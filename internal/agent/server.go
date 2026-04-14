@@ -61,6 +61,12 @@ func Run(port string, version string) error {
 	mux.HandleFunc("GET /drivers/upgrade", requireAuth(handleDriversUpgrade))
 	mux.HandleFunc("GET /firmware", requireAuth(handleFirmware))
 	mux.HandleFunc("GET /firmware/upgrade", requireAuth(handleFirmwareUpgrade))
+	// POST /reboot is a dedicated endpoint the daemon calls AFTER a
+	// successful update apply. Keeping reboot out of the upgrade
+	// handlers themselves lets the daemon supervise the reboot
+	// (heartbeat polling, timeout ladder, version verification)
+	// instead of fire-and-forgetting it from the agent side.
+	mux.HandleFunc("POST /reboot", requireAuth(handleReboot))
 
 	addr := ":" + port
 	log.Printf("yokai agent %s starting on %s", version, addr)

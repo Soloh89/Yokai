@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // PackageUpdate represents a single upgradable package.
@@ -121,7 +122,13 @@ func handleDriversUpgrade(w http.ResponseWriter, r *http.Request) {
 	// Get current driver major version
 	out, _ := exec.Command("nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader").Output()
 	major := majorVersion(strings.TrimSpace(string(out)))
-	streamCommandThenReboot(w, r, "sudo", "apt", "install", "-y", "nvidia-driver-"+major)
+	// Run the upgrade WITHOUT rebooting. The daemon's supervised
+	// update flow is responsible for triggering a reboot separately
+	// via POST /reboot once the apply has succeeded, so it can also
+	// own the post-reboot heartbeat supervision and version
+	// verification. The old streamCommandThenReboot was fire-and-
+	// forget and a failed reboot left the device permanently dark.
+	streamCommand(w, r, "sudo", "apt", "install", "-y", "nvidia-driver-"+major)
 }
 
 // FirmwareUpdate represents a single firmware update.
@@ -223,12 +230,42 @@ func parseFwupdUpdates(bios string) FirmwareInfo {
 func handleFirmwareUpgrade(w http.ResponseWriter, r *http.Request) {
 	manufacturer := strings.ToLower(dmidecodeField("system-manufacturer"))
 
+	// As with handleDriversUpgrade, do NOT reboot here. The daemon's
+	// supervised update flow owns reboot timing + heartbeat
+	// verification via the separate POST /reboot endpoint.
 	if strings.Contains(manufacturer, "dell") {
-		streamCommandThenReboot(w, r, "sudo", "dsu", "--non-interactive", "--apply-upgrades")
+		streamCommand(w, r, "sudo", "dsu", "--non-interactive", "--apply-upgrades")
 		return
 	}
 
-	streamCommandThenReboot(w, r, "sudo", "fwupdmgr", "update", "-y")
+	streamCommand(w, r, "sudo", "fwupdmgr", "update", "-y")
+}
+
+// handleReboot is the dedicated reboot endpoint. The daemon's
+// supervised update flow calls it AFTER a successful update apply so
+// that the daemon can start supervising the reboot (heartbeat poll,
+// timeout ladder, version verification) BEFORE the device goes dark.
+//
+// Returns 202 Accepted immediately and invokes systemctl reboot in a
+// goroutine so the HTTP response has a chance to flush before the
+// kernel tears down networking. A 2-second delay matches the original
+// streamCommandThenReboot behaviour — but is now opt-in per call.
+func handleReboot(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusAccepted, map[string]string{
+		"status": "rebooting",
+	})
+	go func() {
+		time.Sleep(2 * time.Second)
+		// Prefer systemctl reboot over raw `reboot` — it runs through
+		// systemd's shutdown units and gives running services a clean
+		// stop signal. Falls back to `reboot` if systemctl isn't on
+		// the PATH.
+		if _, err := exec.LookPath("systemctl"); err == nil {
+			_ = exec.Command("sudo", "systemctl", "reboot").Run()
+			return
+		}
+		_ = exec.Command("sudo", "reboot").Run()
+	}()
 }
 
 // streamCommand runs a command and streams output as SSE.
@@ -272,55 +309,9 @@ func streamCommand(w http.ResponseWriter, r *http.Request, name string, args ...
 	flusher.Flush()
 }
 
-// streamCommandThenReboot runs a command, streams output, and reboots on success.
-func streamCommandThenReboot(w http.ResponseWriter, r *http.Request, name string, args ...string) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming not supported", http.StatusInternalServerError)
-		return
-	}
-
-	cmd := exec.CommandContext(r.Context(), name, args...)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		fmt.Fprintf(w, "data: error: %s\n\n", err.Error())
-		flusher.Flush()
-		return
-	}
-	cmd.Stderr = cmd.Stdout
-
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(w, "data: error: %s\n\n", err.Error())
-		flusher.Flush()
-		return
-	}
-
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		fmt.Fprintf(w, "data: %s\n\n", scanner.Text())
-		flusher.Flush()
-	}
-
-	if err := cmd.Wait(); err != nil {
-		fmt.Fprintf(w, "event: error\ndata: %s\n\n", err.Error())
-		flusher.Flush()
-		return
-	}
-
-	// Update succeeded — reboot
-	fmt.Fprintf(w, "data: Update complete. Rebooting in 5 seconds...\n\n")
-	flusher.Flush()
-
-	fmt.Fprintf(w, "event: done\ndata: rebooting\n\n")
-	flusher.Flush()
-
-	// Schedule reboot in 5 seconds so the SSE response finishes first
-	go func() {
-		exec.Command("sleep", "5").Run()
-		exec.Command("sudo", "reboot").Run()
-	}()
-}
+// NOTE: streamCommandThenReboot was removed. Its fire-and-forget reboot
+// model left devices unreachable with no supervision or recovery path.
+// Update handlers now use streamCommand and the daemon's supervised
+// update flow explicitly triggers a reboot via POST /reboot after a
+// successful apply, so the reboot is watched end-to-end with a
+// timeout ladder and recovery hooks.
