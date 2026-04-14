@@ -51,10 +51,23 @@ func (a *Aggregator) agentDo(method, url, deviceID string, body io.Reader) (*htt
 	return a.client.Do(req)
 }
 
-// AgentMetrics represents metrics from a single device agent
+// AgentMetrics represents metrics from a single device agent.
+//
+// When Online is false the CPU / RAM / Swap / Disk / GPUs / Containers
+// fields are explicitly set to json.RawMessage("null") so that
+// - the JSON response always has the keys (backward-compat with
+//   clients that indexed into them unconditionally), but
+// - every value is a literal `null` instead of last-successful-poll
+//   data, so the UI cannot accidentally render stale metrics on a
+//   device that's no longer responding.
+//
+// LastSeen records the timestamp of the most recent successful poll
+// so the UI can display "offline — last seen 4m ago" without needing
+// any of the actual metric values.
 type AgentMetrics struct {
 	DeviceID   string          `json:"device_id"`
 	Timestamp  time.Time       `json:"timestamp"`
+	LastSeen   time.Time       `json:"last_seen,omitempty"`
 	Online     bool            `json:"online"`
 	CPU        json.RawMessage `json:"cpu"`
 	RAM        json.RawMessage `json:"ram"`
@@ -153,9 +166,11 @@ func (a *Aggregator) pollDevice(deviceID string) {
 	}
 
 	// Convert to AgentMetrics
+	now := time.Now()
 	metrics := &AgentMetrics{
 		DeviceID:  deviceID,
-		Timestamp: time.Now(),
+		Timestamp: now,
+		LastSeen:  now,
 		Online:    true,
 	}
 
@@ -201,20 +216,48 @@ func (a *Aggregator) pollDevice(deviceID string) {
 	a.mu.Unlock()
 }
 
-// setDeviceOffline marks a device as offline
+// nullJSON is a reusable json.RawMessage holding the literal `null`.
+// We assign it to every metric field when a device transitions to
+// offline so the JSON response carries explicit nulls rather than
+// omitted fields OR stale last-successful-poll data. Using a shared
+// literal avoids a per-call allocation.
+var nullJSON = json.RawMessage("null")
+
+// setDeviceOffline marks a device as offline AND clears the cached
+// metric values so the UI can never render stale CPU / RAM / GPU /
+// container numbers on a device that's no longer responding.
+//
+// The previous implementation only flipped the Online flag and left
+// the last successful poll's payload in place, which meant the daemon
+// returned `"online": false` alongside fully-populated live-looking
+// metrics. The dashboard rendered them as live, and the user saw
+// offline devices appearing to tick along with real numbers.
+//
+// LastSeen is preserved from any existing entry so the UI can show
+// "offline — last seen Nm ago" without needing the actual values.
 func (a *Aggregator) setDeviceOffline(deviceID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if existing, exists := a.metrics[deviceID]; exists {
-		existing.Online = false
-		existing.Timestamp = time.Now()
-	} else {
-		a.metrics[deviceID] = &AgentMetrics{
-			DeviceID:  deviceID,
-			Timestamp: time.Now(),
-			Online:    false,
-		}
+	// Preserve LastSeen from the previous entry (if any) so we know
+	// when the device was last known healthy. A brand-new entry that
+	// has never been online starts with LastSeen as zero time.
+	var lastSeen time.Time
+	if existing, ok := a.metrics[deviceID]; ok {
+		lastSeen = existing.LastSeen
+	}
+
+	a.metrics[deviceID] = &AgentMetrics{
+		DeviceID:   deviceID,
+		Timestamp:  time.Now(),
+		LastSeen:   lastSeen,
+		Online:     false,
+		CPU:        nullJSON,
+		RAM:        nullJSON,
+		Swap:       nullJSON,
+		Disk:       nullJSON,
+		GPUs:       nullJSON,
+		Containers: nullJSON,
 	}
 }
 
